@@ -471,6 +471,7 @@ create_proxy_common_snippet() {
         cat > "${snippet_file}" <<'EOF'
 proxy_http_version 1.1;
 
+# BREBES-WAF: Standard proxy headers for real client IP & origin context.
 proxy_set_header Host $host;
 proxy_set_header X-Forwarded-Host $host;
 proxy_set_header X-Forwarded-Proto $scheme;
@@ -481,20 +482,38 @@ proxy_set_header X-Real-IP $remote_addr;
 # BREBES-WAF: propagate Nginx-generated request ID to the upstream.
 proxy_set_header X-Request-ID $request_id;
 
-# Minta backend mengirim response tanpa kompresi
+# Minta backend mengirim response tanpa kompresi (agar ModSecurity response body dapat inspeksi)
 proxy_set_header Accept-Encoding "";
 EOF
         chmod 0644 "${snippet_file}"
-        log_ok "Nginx proxy common snippet baru dibuat dengan X-Request-ID."
-    elif grep -Eq '^[[:space:]]*proxy_set_header[[:space:]]+X-Request-ID[[:space:]]+' "${snippet_file}"; then
-        log_ok "X-Request-ID sudah ada; konfigurasi existing dipertahankan."
-    else
-        {
-            printf '\n'
-            printf '%s\n' '# BREBES-WAF: propagate Nginx-generated request ID to the upstream.'
-            printf '%s\n' 'proxy_set_header X-Request-ID $request_id;'
-        } >> "${snippet_file}"
-        log_ok "X-Request-ID ditambahkan tanpa mengubah isi snippet existing."
+        log_ok "Nginx proxy common snippet baru dibuat dengan header real client IP lengkap."
+        return 0
+    fi
+
+    # Ensure every required real-IP & tracing header exists without wiping custom directives.
+    local required_headers=(
+        'proxy_set_header Host $host;'
+        'proxy_set_header X-Forwarded-Host $host;'
+        'proxy_set_header X-Forwarded-Proto $scheme;'
+        'proxy_set_header X-Forwarded-Port $server_port;'
+        'proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;'
+        'proxy_set_header X-Real-IP $remote_addr;'
+        'proxy_set_header X-Request-ID $request_id;'
+        'proxy_set_header Accept-Encoding "";'
+    )
+
+    local header_line header_key added=0
+    for header_line in "${required_headers[@]}"; do
+        header_key="$(awk '{print $2}' <<< "${header_line}")"
+        if ! grep -Eq "^[[:space:]]*proxy_set_header[[:space:]]+${header_key}[[:space:]]+" "${snippet_file}"; then
+            printf '%s\n' "${header_line}" >> "${snippet_file}"
+            log_ok "Ditambahkan ke proxy-common.conf: ${header_line}"
+            added=$((added + 1))
+        fi
+    done
+
+    if [[ "${added}" -eq 0 ]]; then
+        log_ok "proxy-common.conf sudah lengkap dengan semua header real client IP & X-Request-ID."
     fi
 }
 
