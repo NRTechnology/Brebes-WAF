@@ -4,29 +4,23 @@
 # BREBES-WAF
 # =============================================================================
 # Script  : analyze-detection.sh
-# Version : 1.4.0
+# Version : 1.5.0
 #
 # Description:
-#   Analyze ModSecurity audit logs for a specific domain and date.
-#   Displays BREBES-WAF, OWASP CRS, and other ModSecurity rule detections,
-#   including a frequency summary grouped by Rule ID.
+#   Analyze ModSecurity concurrent audit logs for a specific domain and date.
+#   Displays enriched detection details (Timestamp, Client IP, Method, URI,
+#   HTTP Status, Rule ID, Message) plus summaries by Rule ID, Top Client IPs,
+#   and Top Targeted URIs.
 #
 # Usage:
-#   ./analyze-detection.sh <domain> [YYYYMMDD]
+#   ./analyze-detection.sh <domain> [YYYYMMDD] [--summary-only]
 #
 # Example:
 #   ./analyze-detection.sh app.example.com
-#   ./analyze-detection.sh app.example.com 20260915
+#   ./analyze-detection.sh app.example.com 20261228
+#   ./analyze-detection.sh app.example.com 20261228 --summary-only
 #
-# Audit log structure:
-#   ---xxxx---B--
-#   POST /path HTTP/1.1
-#   Host: example.brebeskab.go.id
-#   ...
-#   ---xxxx---H--
-#   ModSecurity: Access denied ... [id "2001001"] ...
-#
-# Domain detection is based on HTTP Host from section B.
+# Domain detection is based strictly on HTTP Host from section B.
 # Do NOT use [hostname "..."] from section H to identify the domain.
 # =============================================================================
 
@@ -37,6 +31,7 @@ set -u
 # =============================================================================
 
 BASE_DIR="/var/log/nginx/modsecurity"
+SUMMARY_ONLY=false
 
 # =============================================================================
 # Functions
@@ -46,11 +41,15 @@ usage() {
     cat <<EOF
 
 Usage:
-  $0 <domain> [YYYYMMDD]
+  $0 <domain> [YYYYMMDD] [--summary-only]
+
+Options:
+  --summary-only   Show only summary tables (hide per-file raw detections)
 
 Example:
   $0 app.example.com
-  $0 app.example.com 20260915
+  $0 app.example.com 20261228
+  $0 app.example.com 20261228 --summary-only
 
 EOF
 }
@@ -62,18 +61,12 @@ die() {
 
 normalize_host() {
     local host="$1"
-
-    # Remove CR/LF and surrounding whitespace.
     host="${host//$'\r'/}"
     host="${host//$'\n'/}"
     host="${host#"${host%%[![:space:]]*}"}"
     host="${host%"${host##*[![:space:]]}"}"
-
-    # Hostnames are case-insensitive; a trailing DNS dot is optional.
     host="${host%.}"
 
-    # Remove a numeric port from ordinary hostname:port or IPv4:port.
-    # Do not alter IPv6 literals, which contain more than one colon.
     if [[ "$host" =~ ^([^:]+):[0-9]+$ ]]; then
         host="${BASH_REMATCH[1]}"
     fi
@@ -85,8 +78,32 @@ normalize_host() {
 # Arguments and validation
 # =============================================================================
 
-DOMAIN="${1:-}"
-DATE="${2:-$(date +%Y%m%d)}"
+DOMAIN=""
+DATE=""
+
+for arg in "$@"; do
+    case "$arg" in
+        --summary-only)
+            SUMMARY_ONLY=true
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            if [[ -z "$DOMAIN" ]]; then
+                DOMAIN="$arg"
+            elif [[ -z "$DATE" ]]; then
+                DATE="$arg"
+            else
+                usage
+                die "Unexpected argument: ${arg}"
+            fi
+            ;;
+    esac
+done
+
+DATE="${DATE:-$(date +%Y%m%d)}"
 
 if [[ -z "$DOMAIN" ]]; then
     usage
@@ -99,8 +116,6 @@ if [[ -z "$DOMAIN" || "$DOMAIN" == *"/"* || "$DOMAIN" == *" "* ]]; then
     die "Invalid domain: ${DOMAIN}"
 fi
 
-# Strict date format and real calendar-date validation prevent path traversal
-# and accidental access to an unintended log directory.
 if [[ ! "$DATE" =~ ^[0-9]{8}$ ]]; then
     die "Invalid date format. Use YYYYMMDD."
 fi
@@ -118,7 +133,7 @@ LOG_DIR="${BASE_DIR}/${DATE}"
 # Dependency checks
 # =============================================================================
 
-for command_name in awk date find grep sort strings; do
+for command_name in awk date find sort strings head; do
     command -v "$command_name" >/dev/null 2>&1 ||
         die "Required command not found: ${command_name}"
 done
@@ -129,7 +144,7 @@ done
 
 echo
 echo "============================================================"
-echo " BREBES-WAF Detection Analysis"
+echo " BREBES-WAF Detection Analysis (v1.5.0)"
 echo "============================================================"
 echo
 echo "Domain : ${DOMAIN}"
@@ -137,7 +152,7 @@ echo "Date   : ${DATE}"
 echo
 
 # =============================================================================
-# Validate log directory
+# Validate log directory & enumerate files
 # =============================================================================
 
 if [[ ! -d "$LOG_DIR" ]]; then
@@ -148,12 +163,9 @@ if [[ ! -r "$LOG_DIR" || ! -x "$LOG_DIR" ]]; then
     die "Log directory is not readable/searchable: ${LOG_DIR}"
 fi
 
-# Collect files first, preserving filenames with spaces and special characters.
-# Check find's exit status explicitly instead of silently treating errors as
-# an empty directory.
 FIND_ERROR_FILE="$(mktemp)" || die "Unable to create temporary file."
 
-if ! find "$LOG_DIR" -type f -print0 2>"$FIND_ERROR_FILE" |
+if ! find "$LOG_DIR" -type f ! -name 'debug.log' -print0 2>"$FIND_ERROR_FILE" |
     sort -z >"${FIND_ERROR_FILE}.sorted"; then
     cat "$FIND_ERROR_FILE" >&2
     rm -f "$FIND_ERROR_FILE" "${FIND_ERROR_FILE}.sorted"
@@ -194,9 +206,12 @@ UNCLASSIFIED_ID_COUNT=0
 
 declare -A RULE_ID_COUNTS=()
 declare -A RULE_ID_CATEGORIES=()
+declare -A RULE_ID_MESSAGES=()
+declare -A CLIENT_IP_COUNTS=()
+declare -A URI_COUNTS=()
 
 # =============================================================================
-# Process audit logs
+# Process audit logs (single-pass awk extraction per file)
 # =============================================================================
 
 for LOG in "${LOG_FILES[@]}"; do
@@ -207,122 +222,104 @@ for LOG in "${LOG_FILES[@]}"; do
         continue
     fi
 
-    # ModSecurity audit logs may contain binary/NUL bytes. strings keeps the
-    # printable text required by this analyzer and avoids Bash NUL warnings.
-    LOG_CONTENT="$(strings "$LOG" 2>/dev/null)" || {
+    PARSED="$(strings "$LOG" 2>/dev/null | awk '
+        BEGIN { sec=""; req_line=""; host=""; ts=""; cip=""; status=""; det="" }
+        /^---.*---([A-Z])--$/ {
+            sec = $0
+            sub(/^---.*---/, "", sec)
+            sub(/--$/, "", sec)
+            next
+        }
+        sec == "A" && ts == "" {
+            line = $0; sub(/\r$/, "", line)
+            if (match(line, /^\[[^]]+\]/)) ts = substr(line, RSTART+1, RLENGTH-2)
+            split(line, f, " ")
+            if (f[4] != "") cip = f[4]
+        }
+        sec == "B" {
+            line = $0; sub(/\r$/, "", line)
+            if (req_line == "" && line ~ /^[A-Z]+[[:space:]]+/) {
+                req_line = line
+            } else if (host == "" && tolower(line) ~ /^host:[[:space:]]*/) {
+                sub(/^[^:]*:[[:space:]]*/, "", line)
+                host = line
+            }
+        }
+        sec == "F" && status == "" {
+            line = $0; sub(/\r$/, "", line)
+            if (line ~ /^HTTP\/[0-9.]+[[:space:]]+[0-9]{3}/) {
+                split(line, f, " ")
+                status = f[2]
+            }
+        }
+        sec == "H" {
+            line = $0; sub(/\r$/, "", line)
+            if (line != "") det = (det == "" ? line : det "\n" line)
+        }
+        END {
+            if (host != "") {
+                printf "HOST=%s\n", host
+                printf "TS=%s\n", ts
+                printf "CIP=%s\n", cip
+                printf "REQ=%s\n", req_line
+                printf "STATUS=%s\n", status
+                printf "---DETECTIONS---\n%s", det
+            }
+        }
+    ')" || {
         echo "WARNING: Failed to read audit log: ${LOG}" >&2
         continue
     }
 
-    if [[ -z "$LOG_CONTENT" ]]; then
-        continue
-    fi
-
+    [[ -z "$PARSED" ]] && continue
     READABLE_LOGS=$((READABLE_LOGS + 1))
 
-    # Extract HTTP Host only from section B. Header names are case-insensitive.
-    REQUEST_HOST="$(
-        printf '%s\n' "$LOG_CONTENT" |
-        awk '
-            /^---.*---B--$/ {
-                in_request=1
-                next
-            }
-            /^---.*---[A-Z]--$/ {
-                if (in_request) exit
-            }
-            in_request {
-                line=$0
-                sub(/\r$/, "", line)
-                if (tolower(line) ~ /^host:[[:space:]]*/) {
-                    sub(/^[^:]*:[[:space:]]*/, "", line)
-                    print line
-                    exit
-                }
-            }
-        '
-    )"
+    RAW_HOST="${PARSED#HOST=}"
+    RAW_HOST="${RAW_HOST%%$'\n'*}"
+    REQUEST_HOST="$(normalize_host "$RAW_HOST")"
 
-    REQUEST_HOST="$(normalize_host "$REQUEST_HOST")"
-
-    if [[ -z "$REQUEST_HOST" ]]; then
-        continue
-    fi
-
-    if [[ "$REQUEST_HOST" != "$DOMAIN" ]]; then
-        continue
-    fi
-
+    [[ -z "$REQUEST_HOST" || "$REQUEST_HOST" != "$DOMAIN" ]] && continue
     MATCHED_DOMAIN_LOGS=$((MATCHED_DOMAIN_LOGS + 1))
 
-    # Extract section H. Do not use hostname metadata in this section for
-    # request-domain matching.
-    DETECTIONS="$(
-        printf '%s\n' "$LOG_CONTENT" |
-        awk '
-            /^---.*---H--$/ {
-                in_detection=1
-                next
-            }
-            /^---.*---[A-Z]--$/ {
-                if (in_detection) exit
-            }
-            in_detection {
-                print
-            }
-        '
-    )"
+    HEADER_PART="${PARSED%%$'\n---DETECTIONS---'*}"
+    DETECTIONS="${PARSED#*$'\n---DETECTIONS---'$'\n'}"
+    [[ "$DETECTIONS" == "$PARSED" || -z "$DETECTIONS" ]] && continue
 
-    [[ -z "$DETECTIONS" ]] && continue
+    TS="$(awk -F= '/^TS=/{sub(/^TS=/,""); print; exit}' <<<"$HEADER_PART")"
+    CIP="$(awk -F= '/^CIP=/{sub(/^CIP=/,""); print; exit}' <<<"$HEADER_PART")"
+    REQ="$(awk -F= '/^REQ=/{sub(/^REQ=/,""); print; exit}' <<<"$HEADER_PART")"
+    STATUS="$(awk -F= '/^STATUS=/{sub(/^STATUS=/,""); print; exit}' <<<"$HEADER_PART")"
 
-    BREBES_WAF="$(
-        printf '%s\n' "$DETECTIONS" |
-        grep -F 'BREBES-WAF' || true
-    )"
+    METHOD="${REQ%% *}"
+    REST="${REQ#* }"
+    URI="${REST%% *}"
+    URI_PATH="${URI%%\?*}"
 
-    # A CRS event is identified by CRS metadata, not merely by the presence
-    # of an [id "..."] field. Other ModSecurity rules are retained separately.
-    CRS="$(
-        printf '%s\n' "$DETECTIONS" |
-        grep -E 'OWASP_CRS/|owasp-crs|REQUEST-[A-Z0-9_-]+\.conf' |
-        grep -v -F 'BREBES-WAF' || true
-    )"
+    BREBES_WAF=""
+    CRS=""
+    OTHER_RULES=""
+    HAS_DETECTION=false
 
-    # Preserve rule events not recognized as BREBES-WAF or CRS. This avoids
-    # silently dropping vendor/local ModSecurity rules from the report.
-    OTHER_RULES="$(
-        printf '%s\n' "$DETECTIONS" |
-        grep -E '\[id "[0-9]+"\]' |
-        grep -v -F 'BREBES-WAF' |
-        grep -v -E 'OWASP_CRS/|owasp-crs|REQUEST-[A-Z0-9_-]+\.conf' || true
-    )"
-
-    if [[ -z "$BREBES_WAF" && -z "$CRS" && -z "$OTHER_RULES" ]]; then
-        continue
-    fi
-
-    DETECTION_LOGS=$((DETECTION_LOGS + 1))
-
-    # Count BREBES-WAF events.
-    if [[ -n "$BREBES_WAF" ]]; then
-        COUNT="$(printf '%s\n' "$BREBES_WAF" | grep -c -F 'BREBES-WAF' || true)"
-        BREBES_WAF_COUNT=$((BREBES_WAF_COUNT + COUNT))
-    fi
-
-    # Count CRS and other rule events and build a Rule ID frequency summary.
     while IFS= read -r DETECTION_LINE; do
         [[ -z "$DETECTION_LINE" ]] && continue
 
         if [[ "$DETECTION_LINE" == *'BREBES-WAF'* ]]; then
             CATEGORY="BREBES-WAF"
+            BREBES_WAF+="${DETECTION_LINE}"$'\n'
+            BREBES_WAF_COUNT=$((BREBES_WAF_COUNT + 1))
+            HAS_DETECTION=true
         elif [[ "$DETECTION_LINE" == *'OWASP_CRS/'* ||
                 "$DETECTION_LINE" == *'owasp-crs'* ||
                 "$DETECTION_LINE" =~ REQUEST-[A-Z0-9_-]+\.conf ]]; then
             CATEGORY="OWASP CRS"
+            CRS+="${DETECTION_LINE}"$'\n'
             CRS_COUNT=$((CRS_COUNT + 1))
+            HAS_DETECTION=true
         elif [[ "$DETECTION_LINE" =~ \[id[[:space:]]\"[0-9]+\"\] ]]; then
             CATEGORY="Other ModSecurity"
+            OTHER_RULES+="${DETECTION_LINE}"$'\n'
             OTHER_RULE_COUNT=$((OTHER_RULE_COUNT + 1))
+            HAS_DETECTION=true
         else
             continue
         fi
@@ -339,39 +336,49 @@ for LOG in "${LOG_FILES[@]}"; do
             else
                 RULE_ID_CATEGORIES["$RULE_ID"]="$CATEGORY"
             fi
+
+            if [[ -z "${RULE_ID_MESSAGES[$RULE_ID]:-}" && "$DETECTION_LINE" =~ \[msg[[:space:]]\"([^\"]+)\"\] ]]; then
+                RULE_ID_MESSAGES["$RULE_ID"]="${BASH_REMATCH[1]}"
+            fi
         else
             UNCLASSIFIED_ID_COUNT=$((UNCLASSIFIED_ID_COUNT + 1))
         fi
     done <<<"$DETECTIONS"
 
-    # =========================================================================
-    # Display detections for this audit log
-    # =========================================================================
+    [[ "$HAS_DETECTION" == false ]] && continue
+    DETECTION_LOGS=$((DETECTION_LOGS + 1))
 
-    echo "============================================================"
-    echo " Log File : ${LOG}"
-    echo " Domain   : ${REQUEST_HOST}"
-    echo "============================================================"
+    [[ -n "$CIP" ]] && CLIENT_IP_COUNTS["$CIP"]=$(( ${CLIENT_IP_COUNTS["$CIP"]:-0} + 1 ))
+    [[ -n "$URI_PATH" ]] && URI_COUNTS["${METHOD:-?} ${URI_PATH}"]=$(( ${URI_COUNTS["${METHOD:-?} ${URI_PATH}"]:-0} + 1 ))
 
-    if [[ -n "$BREBES_WAF" ]]; then
+    if [[ "$SUMMARY_ONLY" == false ]]; then
+        echo "============================================================"
+        echo " Log File  : ${LOG}"
+        echo " Time      : ${TS:-N/A} | Client IP: ${CIP:-N/A} | Status: ${STATUS:-N/A}"
+        echo " Request   : ${METHOD:-N/A} ${URI:-N/A}"
+        echo " Domain    : ${REQUEST_HOST}"
+        echo "============================================================"
+
+        if [[ -n "$BREBES_WAF" ]]; then
+            echo
+            echo "===== BREBES-WAF ====="
+            printf '%s' "$BREBES_WAF"
+        fi
+
+        if [[ -n "$CRS" ]]; then
+            echo
+            echo "===== OWASP CRS ====="
+            printf '%s' "$CRS"
+        fi
+
+        if [[ -n "$OTHER_RULES" ]]; then
+            echo
+            echo "===== OTHER MODSECURITY RULES ====="
+            printf '%s' "$OTHER_RULES"
+        fi
+
         echo
-        echo "===== BREBES-WAF ====="
-        printf '%s\n' "$BREBES_WAF"
     fi
-
-    if [[ -n "$CRS" ]]; then
-        echo
-        echo "===== OWASP CRS ====="
-        printf '%s\n' "$CRS"
-    fi
-
-    if [[ -n "$OTHER_RULES" ]]; then
-        echo
-        echo "===== OTHER MODSECURITY RULES ====="
-        printf '%s\n' "$OTHER_RULES"
-    fi
-
-    echo
 done
 
 # =============================================================================
@@ -387,30 +394,67 @@ echo "Date                         : ${DATE}"
 echo "Total audit log files        : ${TOTAL_LOGS}"
 echo "Readable audit log files     : ${READABLE_LOGS}"
 echo "Domain matched audit logs    : ${MATCHED_DOMAIN_LOGS}"
-echo "Logs containing detections  : ${DETECTION_LOGS}"
+echo "Logs containing detections   : ${DETECTION_LOGS}"
 echo "BREBES-WAF detection events  : ${BREBES_WAF_COUNT}"
 echo "OWASP CRS detection events   : ${CRS_COUNT}"
 echo "Other ModSecurity events     : ${OTHER_RULE_COUNT}"
 echo "Rule events without ID       : ${UNCLASSIFIED_ID_COUNT}"
 echo
 
-# Rule ID summary, sorted numerically by Rule ID.
+# Rule ID summary sorted by highest event count.
 echo "============================================================"
-echo " Rule ID Summary"
+echo " Rule ID Summary (sorted by event count)"
 echo "============================================================"
 
 if [[ "${#RULE_ID_COUNTS[@]}" -eq 0 ]]; then
     echo "No Rule ID events found."
 else
-    printf '%-12s %-24s %s\n' "RULE ID" "CATEGORY" "EVENT COUNT"
-    printf '%-12s %-24s %s\n' "------------" "------------------------" "-----------"
+    printf '%-10s %-8s %-20s %s\n' "RULE ID" "COUNT" "CATEGORY" "MESSAGE"
+    printf '%-10s %-8s %-20s %s\n' "----------" "--------" "--------------------" "-------"
 
-    while IFS= read -r RULE_ID; do
-        printf '%-12s %-24s %s\n' \
+    while IFS=$'\t' read -r COUNT RULE_ID; do
+        printf '%-10s %-8s %-20s %s\n' \
             "$RULE_ID" \
+            "$COUNT" \
             "${RULE_ID_CATEGORIES[$RULE_ID]}" \
-            "${RULE_ID_COUNTS[$RULE_ID]}"
-    done < <(printf '%s\n' "${!RULE_ID_COUNTS[@]}" | sort -n)
+            "${RULE_ID_MESSAGES[$RULE_ID]:-N/A}"
+    done < <(
+        for id in "${!RULE_ID_COUNTS[@]}"; do
+            printf '%d\t%s\n' "${RULE_ID_COUNTS[$id]}" "$id"
+        done | sort -k1,1nr -k2,2n
+    )
+fi
+
+echo
+echo "============================================================"
+echo " Top Client IPs (by detection logs)"
+echo "============================================================"
+if [[ "${#CLIENT_IP_COUNTS[@]}" -eq 0 ]]; then
+    echo "No client IP data available."
+else
+    printf '%-8s %s\n' "LOGS" "CLIENT IP"
+    printf '%-8s %s\n' "--------" "---------"
+    for ip in "${!CLIENT_IP_COUNTS[@]}"; do
+        printf '%d\t%s\n' "${CLIENT_IP_COUNTS[$ip]}" "$ip"
+    done | sort -k1,1nr | head -n 10 | while IFS=$'\t' read -r cnt ip; do
+        printf '%-8s %s\n' "$cnt" "$ip"
+    done
+fi
+
+echo
+echo "============================================================"
+echo " Top Targeted Endpoints (by detection logs)"
+echo "============================================================"
+if [[ "${#URI_COUNTS[@]}" -eq 0 ]]; then
+    echo "No endpoint data available."
+else
+    printf '%-8s %s\n' "LOGS" "METHOD & URI"
+    printf '%-8s %s\n' "--------" "------------"
+    for u in "${!URI_COUNTS[@]}"; do
+        printf '%d\t%s\n' "${URI_COUNTS[$u]}" "$u"
+    done | sort -k1,1nr | head -n 10 | while IFS=$'\t' read -r cnt u; do
+        printf '%-8s %s\n' "$cnt" "$u"
+    done
 fi
 
 echo

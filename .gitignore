@@ -1,4 +1,3 @@
-
 # Python virtual environments
 samples/php2shell/.venv/
 
@@ -6,3 +5,6 @@ samples/php2shell/.venv/
 /rules/99-custom-exclusions/*
 !/rules/99-custom-exclusions/README.md
 !/rules/99-custom-exclusions/RULE-ID.txt
+
+# Local installed version marker (generated per host)
+/.version

@@ -3,27 +3,54 @@
 # =============================================================================
 # BREBES-WAF Deployment Script
 # Author  : Brebes CSIRT
-# Version : 1.3
+# Version : 1.4
 # =============================================================================
 #
 
 set -euo pipefail
 
 BREBES_WAF_HOME="/opt/Brebes-WAF"
+REQUIRED_VERSION="1.6.1"
+VERSION_FILE="${BREBES_WAF_HOME}/.version"
+
 RULES_DIR="${BREBES_WAF_HOME}/rules"
 CUSTOM_EXCLUSIONS_DIR="${RULES_DIR}/99-custom-exclusions"
 RULE_ID_FILE="${CUSTOM_EXCLUSIONS_DIR}/RULE-ID.txt"
+MODSECURITY_CONF="/etc/nginx/modsecurity.conf"
+CRS_LOAD_CONF="/etc/nginx/modsecurity/crs-load.conf"
 OUTPUT="/etc/nginx/modsecurity_includes.conf"
 BACKUP="${OUTPUT}.bak"
 
 echo "========================================================="
-echo " BREBES-WAF Deployment"
+echo " BREBES-WAF Deployment (v1.4)"
 echo "========================================================="
 
 if [[ $EUID -ne 0 ]]; then
     echo "[ERROR] Please run as root."
     exit 1
 fi
+
+#
+# [0/5] Verify installed Brebes-WAF baseline version
+#
+echo "[0/5] Verifying BREBES-WAF Baseline Version..."
+
+if [[ ! -f "$VERSION_FILE" ]]; then
+    echo "[ERROR] Version marker not found: $VERSION_FILE"
+    echo "        Run 'sudo ${BREBES_WAF_HOME}/scripts/install-requirements.sh' first"
+    echo "        to migrate existing configs and apply baseline ${REQUIRED_VERSION}."
+    exit 1
+fi
+
+INSTALLED_VERSION="$(grep -E '^version=' "$VERSION_FILE" 2>/dev/null | head -n 1 | cut -d'=' -f2- | tr -d '[:space:]' || true)"
+
+if [[ "$INSTALLED_VERSION" != "$REQUIRED_VERSION" ]]; then
+    echo "[ERROR] Baseline version mismatch (installed: ${INSTALLED_VERSION:-unknown}, required: ${REQUIRED_VERSION})."
+    echo "        Run 'sudo ${BREBES_WAF_HOME}/scripts/install-requirements.sh' to align this host."
+    exit 1
+fi
+
+echo "[ OK ] Baseline version verified: ${INSTALLED_VERSION}"
 
 if [[ ! -d "$RULES_DIR" ]]; then
     echo "[ERROR] Rules directory not found: $RULES_DIR"
@@ -178,17 +205,18 @@ cat > "$TMPFILE" <<EOF
 # Auto Generated File
 # DO NOT EDIT MANUALLY
 #
-# Generated : $(date)
-# Rule Count: ${RULE_COUNT}
+# Baseline Version : ${INSTALLED_VERSION}
+# Generated        : $(date)
+# Rule Count       : ${RULE_COUNT}
 # =============================================================================
 #
 
-include modsecurity.conf
+include ${MODSECURITY_CONF}
 
 #
 # OWASP CRS
 #
-include /etc/nginx/modsecurity/crs-load.conf
+include ${CRS_LOAD_CONF}
 
 #
 # BREBES-WAF Rules
@@ -215,6 +243,7 @@ if nginx -t; then
     echo "[5/5] Deployment Successful"
     echo
     echo "-----------------------------------------"
+    echo "Baseline Version     : $INSTALLED_VERSION"
     echo "Loaded Rules         : $RULE_COUNT"
     echo "Custom Exclusion IDs : $CUSTOM_RULE_COUNT"
     echo "Include File         : $OUTPUT"

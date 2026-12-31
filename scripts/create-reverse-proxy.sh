@@ -4,26 +4,16 @@
 # Nginx Reverse Proxy Configuration Generator
 #
 # File    : scripts/create-reverse-proxy.sh
-# Version : 1.2.0
+# Version : 1.3.0
 #
-# Changes:
-#   - Uses brebes_waf_json instead of reverser for new virtual hosts.
-#   - Refuses to overwrite an existing vhost or enabled site.
-#   - Verifies that brebes_waf_json is defined exactly once in active Nginx
-#     configuration before generating a virtual host.
-#   - Validates Nginx configuration and rolls back only files created by this
-#     execution if validation fails.
-#   - Verifies the active vhost using directives, not nginx -T header paths.
-#   - Registers EXIT-based rollback so explicit die/exit failures also clean up.
-#   - Fixes printf newline handling in post-generation nginx -T verification.
-#   - Normalizes trailing semicolons when parsing Nginx directives with awk.
-#   - Does not reload or restart Nginx automatically.
-#   - Optionally registers the new vhost access/error logs in Wazuh Agent
-#     when the Agent binary, service unit, and ossec.conf are available.
-#   - Wazuh integration is idempotent, backed up, validated, and non-fatal
-#     to reverse-proxy creation when Wazuh is absent or integration fails.
-#
-# Existing virtual hosts and running configurations are not modified.
+# Changes (v1.3.0):
+#   - Verifies /opt/Brebes-WAF/.version matches baseline 1.6.1 before creating
+#     a new virtual host.
+#   - Validates that /etc/nginx/snippets/proxy-common.conf defines required
+#     real client IP and tracing headers (X-Real-IP, X-Forwarded-For,
+#     X-Forwarded-Proto, X-Request-ID).
+#   - Retains all v1.2.0 safety guarantees (atomic writes, rollback on error,
+#     brebes_waf_json verification, and optional non-fatal Wazuh registration).
 # =============================================================================
 
 set -Eeuo pipefail
@@ -32,14 +22,17 @@ set -Eeuo pipefail
 # Configuration
 # =============================================================================
 
+BREBES_WAF_HOME="/opt/Brebes-WAF"
+REQUIRED_VERSION="1.6.1"
+VERSION_FILE="${BREBES_WAF_HOME}/.version"
+
 NGINX_SITES_AVAILABLE="/etc/nginx/sites-available"
 NGINX_SITES_ENABLED="/etc/nginx/sites-enabled"
 NGINX_SNIPPET="/etc/nginx/snippets/proxy-common.conf"
 JSON_LOG_FORMAT_NAME="brebes_waf_json"
 NGINX_JSON_LOG_FORMAT_FILE="/etc/nginx/conf.d/brebes-waf-log-format.conf"
 
-# Optional Wazuh Agent integration. This is deliberately local to the
-# endpoint; no Manager enrollment, group, or identity settings are changed.
+# Optional Wazuh Agent integration.
 WAZUH_AGENT_BIN="/var/ossec/bin/wazuh-agentd"
 WAZUH_AGENT_CONFIG="/var/ossec/etc/ossec.conf"
 WAZUH_AGENT_SERVICE="wazuh-agent"
@@ -113,12 +106,9 @@ register_wazuh_logs() {
     local was_active=false
     local backup_file=""
     local temp_ossec=""
-    local awk_status=0
 
     log_info "Memeriksa integrasi Wazuh Agent ..."
 
-    # Agent is considered available only when its executable, configuration,
-    # and systemd unit are all present. Absence must never block vhost creation.
     if [[ ! -x "${WAZUH_AGENT_BIN}" ]]; then
         log_info "Wazuh Agent tidak ditemukan; integrasi log dilewati."
         return 0
@@ -139,8 +129,6 @@ register_wazuh_logs() {
 
     log_ok "Wazuh Agent dan ossec.conf ditemukan."
 
-    # Check exact locations. Existing entries are retained. If an exact path
-    # exists with a conflicting format, do not silently rewrite user config.
     if grep -Fq "<location>${ACCESS_LOG}</location>" "${WAZUH_AGENT_CONFIG}"; then
         access_exists=true
         if awk -v p="${ACCESS_LOG}" '
@@ -183,7 +171,6 @@ register_wazuh_logs() {
         return 0
     fi
 
-    # Keep backup and temporary file in the same directory for atomic rename.
     backup_file="${WAZUH_AGENT_CONFIG}.pre-brebes-waf-${DOMAIN}.$(date +%Y%m%d-%H%M%S)"
     temp_ossec="$(mktemp "${WAZUH_AGENT_CONFIG}.tmp.XXXXXX")" || {
         log_warn "Tidak dapat membuat file sementara untuk ossec.conf."
@@ -196,8 +183,6 @@ register_wazuh_logs() {
         return 0
     fi
 
-    # Insert only missing localfile blocks immediately before </ossec_config>.
-    # The existing file content and all unrelated localfile entries are kept.
     if ! awk \
         -v add_access="$([[ "${access_exists}" == "false" ]] && echo 1 || echo 0)" \
         -v add_error="$([[ "${error_exists}" == "false" ]] && echo 1 || echo 0)" \
@@ -236,7 +221,6 @@ register_wazuh_logs() {
         return 0
     fi
 
-    # Validate the updated Agent configuration before attempting a restart.
     if ! "${WAZUH_AGENT_BIN}" -t >/dev/null 2>&1; then
         cp -a -- "${backup_file}" "${WAZUH_AGENT_CONFIG}"
         log_warn "Validasi konfigurasi Wazuh gagal; ossec.conf dipulihkan dari backup."
@@ -355,13 +339,10 @@ cleanup_on_error() {
     return "${exit_code}"
 }
 
-# Register rollback handler. On successful exit (status 0), it leaves the
-# generated configuration in place. On failure, it removes only artifacts
-# created by this execution.
 trap cleanup_on_error EXIT
 
 # =============================================================================
-# Preconditions and validation
+# Preconditions, baseline version & validation
 # =============================================================================
 
 [[ "${EUID}" -eq 0 ]] || die "Script harus dijalankan sebagai root."
@@ -369,6 +350,17 @@ trap cleanup_on_error EXIT
 command -v nginx >/dev/null 2>&1 || die "Nginx tidak ditemukan."
 command -v awk >/dev/null 2>&1 || die "awk tidak ditemukan."
 command -v grep >/dev/null 2>&1 || die "grep tidak ditemukan."
+
+# Baseline version check
+if [[ ! -f "${VERSION_FILE}" ]]; then
+    die "File versi tidak ditemukan (${VERSION_FILE}). Jalankan 'sudo ${BREBES_WAF_HOME}/scripts/install-requirements.sh' terlebih dahulu."
+fi
+
+INSTALLED_VERSION="$(grep -E '^version=' "${VERSION_FILE}" 2>/dev/null | head -n 1 | cut -d'=' -f2- | tr -d '[:space:]' || true)"
+if [[ "${INSTALLED_VERSION}" != "${REQUIRED_VERSION}" ]]; then
+    die "Versi baseline tidak cocok (terpasang: ${INSTALLED_VERSION:-unknown}, dibutuhkan: ${REQUIRED_VERSION}). Jalankan 'sudo ${BREBES_WAF_HOME}/scripts/install-requirements.sh'."
+fi
+log_ok "Versi baseline terverifikasi: ${INSTALLED_VERSION}"
 
 # Restrict domain to DNS hostname characters to prevent Nginx config injection.
 if [[ ! "${DOMAIN}" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$ ]]; then
@@ -394,6 +386,14 @@ done
 
 [[ -f "${NGINX_SNIPPET}" ]] ||
     die "Nginx proxy common snippet tidak ditemukan: ${NGINX_SNIPPET}"
+
+# Verify real client IP & tracing headers exist in proxy-common.conf
+for req_hdr in X-Real-IP X-Forwarded-For X-Forwarded-Proto X-Request-ID; do
+    if ! grep -Eq "^[[:space:]]*proxy_set_header[[:space:]]+${req_hdr}[[:space:]]+" "${NGINX_SNIPPET}"; then
+        die "Header wajib '${req_hdr}' tidak ditemukan di ${NGINX_SNIPPET}. Jalankan ulang install-requirements.sh."
+    fi
+done
+log_ok "Header real client IP & X-Request-ID terverifikasi di ${NGINX_SNIPPET}."
 
 # Do not overwrite or replace any existing virtual host or enabled entry.
 if [[ -e "${CONFIG_FILE}" || -L "${CONFIG_FILE}" ]]; then
@@ -478,12 +478,10 @@ EOF
 
 chmod 0644 "${TEMP_CONFIG}"
 
-# Atomic placement. CONFIG_FILE was checked absent above.
 mv -- "${TEMP_CONFIG}" "${CONFIG_FILE}"
 TEMP_CONFIG=""
 CONFIG_CREATED=true
 
-# Create the enabled symlink only after the available file exists.
 ln -s "${CONFIG_FILE}" "${ENABLED_LINK}"
 LINK_CREATED=true
 
@@ -496,8 +494,6 @@ log_info "Testing Nginx configuration ..."
 
 nginx -t
 
-# Verify the vhost by effective directives, not by nginx -T comment header path.
-# nginx -T may report a symlink path or a resolved target depending on include layout.
 NGINX_DUMP_AFTER="$(nginx -T 2>&1)" ||
     die "nginx -T gagal setelah pembuatan virtual host."
 
@@ -535,7 +531,6 @@ if [[ "${VHOST_JSON_LOG_COUNT}" -ne 2 ]]; then
     die "Verifikasi access_log JSON gagal: diharapkan tepat 2 deklarasi, ditemukan ${VHOST_JSON_LOG_COUNT}."
 fi
 
-# Verify the generated vhost does not contain legacy reverser access logging.
 if grep -Eq '^[[:space:]]*access_log[[:space:]].*[[:space:]]reverser([[:space:]]*;|[[:space:]])' "${CONFIG_FILE}"; then
     die "Ditemukan access_log reverser pada konfigurasi baru."
 fi
@@ -545,8 +540,6 @@ log_ok "Virtual host ditemukan pada konfigurasi aktif."
 log_ok "Dua deklarasi access_log menggunakan ${JSON_LOG_FORMAT_NAME}."
 log_ok "Tidak ada access_log reverser pada virtual host baru."
 
-# Optional Wazuh integration. This function is intentionally non-fatal:
-# a Wazuh issue must not roll back a valid Nginx virtual host.
 echo
 register_wazuh_logs
 
@@ -559,6 +552,7 @@ echo "============================================================"
 echo " BREBES-WAF Reverse Proxy Configuration"
 echo "============================================================"
 echo
+echo "Baseline     : ${INSTALLED_VERSION}"
 echo "Domain       : ${DOMAIN}"
 echo "Proxy Pass   : ${PROXY_PASS}"
 echo "SSL Cert     : ${SSL_CERTIFICATE}"
