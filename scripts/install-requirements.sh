@@ -10,7 +10,8 @@
 #
 # Purpose:
 #   First-time installation, dependency setup, ModSecurity configuration,
-#   OWASP CRS configuration, BREBES-WAF rule deployment and Nginx activation.
+#   OWASP CRS configuration, BREBES-WAF rule deployment, legacy cleanup,
+#   version marker tracking (.version), and Nginx activation.
 #
 # Supported:
 #   Ubuntu 26.04 Resolute (primary baseline)
@@ -37,6 +38,8 @@ set -Eeuo pipefail
 # =============================================================================
 
 readonly BREBES_WAF_HOME="/opt/Brebes-WAF"
+readonly BREBES_WAF_VERSION="1.6.1"
+readonly VERSION_FILE="${BREBES_WAF_HOME}/.version"
 
 readonly NGINX_MAIN_CONF="/etc/nginx/nginx.conf"
 readonly NGINX_SITES_ENABLED="/etc/nginx/sites-enabled"
@@ -110,6 +113,7 @@ readonly AUDIT_TYPE="Concurrent"
 # Runtime state
 BACKUP_COMPLETED=false
 UBUNTU_CODENAME=""
+INSTALLED_PREV_VERSION="none"
 
 # =============================================================================
 # Colors & Logging Helpers
@@ -231,6 +235,79 @@ check_exact_directive() {
 }
 
 # =============================================================================
+# Versioning & Legacy Cleanup Functions
+# =============================================================================
+
+detect_brebes_waf_version() {
+    log_section "BREBES-WAF Version Detection"
+
+    if [[ -f "${VERSION_FILE}" ]]; then
+        INSTALLED_PREV_VERSION="$(grep -E '^version=' "${VERSION_FILE}" 2>/dev/null | head -n 1 | cut -d'=' -f2- | tr -d '[:space:]' || true)"
+        [[ -n "${INSTALLED_PREV_VERSION}" ]] || INSTALLED_PREV_VERSION="unknown"
+        log_info "File marker ditemukan: ${VERSION_FILE} (versi: ${INSTALLED_PREV_VERSION})"
+        if [[ "${INSTALLED_PREV_VERSION}" == "${BREBES_WAF_VERSION}" ]]; then
+            log_ok "Host sudah berada pada baseline ${BREBES_WAF_VERSION}; akan dijalankan re-validasi & sinkronisasi."
+        else
+            log_warn "Upgrade/migrasi terdeteksi: ${INSTALLED_PREV_VERSION} -> ${BREBES_WAF_VERSION}"
+        fi
+    else
+        if [[ -f "${MODSECURITY_CONF}" || -f "${MODSECURITY_INCLUDE}" ]]; then
+            INSTALLED_PREV_VERSION="legacy-unversioned"
+            log_warn "Konfigurasi Brebes-WAF existing ditemukan tanpa ${VERSION_FILE} (legacy-unversioned)."
+            log_info "Skrip akan melakukan backup, pembersihan legacy aman, dan menerapkan baseline ${BREBES_WAF_VERSION}."
+        else
+            INSTALLED_PREV_VERSION="none"
+            log_info "Instalasi baru terdeteksi; menerapkan baseline ${BREBES_WAF_VERSION}."
+        fi
+    fi
+}
+
+cleanup_legacy_configurations() {
+    log_section "Legacy Configuration Cleanup"
+    local cleaned=0
+
+    # Hapus file temporary/backup sisa manual dari conf.d jika ada (sudah dibackup ke CURRENT_BACKUP_DIR)
+    local stale_file
+    while IFS= read -r -d '' stale_file; do
+        rm -f -- "${stale_file}"
+        log_info "Dibersihkan file legacy/stale: ${stale_file}"
+        cleaned=$((cleaned + 1))
+    done < <(find "${NGINX_CONF_D}" -maxdepth 1 -type f \( -name 'brebes-waf-*.bak*' -o -name 'brebes-waf-*.tmp*' \) -print0 2>/dev/null)
+
+    # Normalisasi modsecurity_includes.conf jika masih memakai relative include modsecurity.conf
+    if [[ -f "${MODSECURITY_INCLUDE}" ]] && grep -Eq '^[[:space:]]*include[[:space:]]+modsecurity\.conf[[:space:]]*;' "${MODSECURITY_INCLUDE}"; then
+        sed -i -E 's|^[[:space:]]*include[[:space:]]+modsecurity\.conf[[:space:]]*;|include /etc/nginx/modsecurity.conf|' "${MODSECURITY_INCLUDE}"
+        log_ok "Include relatif 'modsecurity.conf' di ${MODSECURITY_INCLUDE} dinormalisasi ke path absolut."
+        cleaned=$((cleaned + 1))
+    fi
+
+    if [[ "${cleaned}" -eq 0 ]]; then
+        log_ok "Tidak ada konfigurasi legacy/stale yang perlu dibersihkan."
+    else
+        log_ok "Pembersihan legacy selesai (${cleaned} item)."
+    fi
+}
+
+write_version_marker() {
+    log_section "Writing BREBES-WAF Version Marker"
+    local tmp_ver
+    tmp_ver="$(mktemp "${VERSION_FILE}.tmp.XXXXXX")"
+
+    cat > "${tmp_ver}" <<EOF
+version=${BREBES_WAF_VERSION}
+baseline=true
+previous_version=${INSTALLED_PREV_VERSION}
+installed_at=$(date -Iseconds)
+os_codename=${UBUNTU_CODENAME}
+script=scripts/install-requirements.sh
+EOF
+
+    chmod 0644 "${tmp_ver}"
+    mv -f -- "${tmp_ver}" "${VERSION_FILE}"
+    log_ok "Version marker ditulis: ${VERSION_FILE} (version=${BREBES_WAF_VERSION})"
+}
+
+# =============================================================================
 # Step Functions
 # =============================================================================
 
@@ -293,6 +370,7 @@ backup_existing_configuration() {
     log_info "Backup konfigurasi existing ke: ${CURRENT_BACKUP_DIR}"
 
     local items=(
+        "${VERSION_FILE}:opt/Brebes-WAF/.version"
         "${NGINX_MAIN_CONF}:etc/nginx/nginx.conf"
         "${NGINX_MODULES_ENABLED}:etc/nginx/modules-enabled"
         "${NGINX_MODULES_AVAILABLE}:etc/nginx/modules-available"
@@ -327,6 +405,7 @@ backup_existing_configuration() {
         echo "OS        : ${PRETTY_NAME:-unknown}"
         echo "Codename  : ${UBUNTU_CODENAME}"
         echo "Version   : ${VERSION_ID:-unknown}"
+        echo "Prev WAF  : ${INSTALLED_PREV_VERSION}"
         echo "Script    : ${0}"
     } > "${CURRENT_BACKUP_DIR}/BACKUP-INFO.txt"
 
@@ -530,7 +609,7 @@ prepare_modsecurity_runtime_and_conf() {
     cat > "${MODSECURITY_CONF}" <<EOF
 # =============================================================================
 # BREBES-WAF
-# ModSecurity v3 Base Configuration (generated by install-requirements.sh v1.6.1)
+# ModSecurity v3 Base Configuration (generated by install-requirements.sh v${BREBES_WAF_VERSION})
 # =============================================================================
 
 SecRuleEngine On
@@ -651,7 +730,7 @@ configure_crs_and_rules() {
 
     local tmp_include="${MODSECURITY_INCLUDE}.tmp.$$"
     {
-        echo "# Generated by scripts/install-requirements.sh v1.6.1 - DO NOT EDIT MANUALLY"
+        echo "# Generated by scripts/install-requirements.sh v${BREBES_WAF_VERSION} - DO NOT EDIT MANUALLY"
         echo "include ${MODSECURITY_CONF}"
         echo "include ${CRS_LOAD_FILE}"
         echo
@@ -977,7 +1056,9 @@ print_summary() {
 
     log_section "BREBES-WAF First-Time Installation Summary"
     echo "    Status                : SUCCESS"
-    echo "    Version               : 1.6.1"
+    echo "    Version               : ${BREBES_WAF_VERSION}"
+    echo "    Previous Version      : ${INSTALLED_PREV_VERSION}"
+    echo "    Version Marker        : ${VERSION_FILE}"
     echo "    BREBES-WAF            : ${BREBES_WAF_HOME}"
     echo "    Ubuntu                : ${PRETTY_NAME:-unknown} (${UBUNTU_CODENAME})"
     echo "    Nginx                 : RUNNING"
@@ -1000,7 +1081,9 @@ main() {
     trap on_error ERR
 
     check_prerequisites
+    detect_brebes_waf_version
     backup_existing_configuration
+    cleanup_legacy_configurations
     configure_ubuntu_repositories
     install_dependencies
     create_proxy_common_snippet
@@ -1012,6 +1095,7 @@ main() {
     configure_modsecurity_log_retention
     validate_audit_log_samples
     validate_and_reload_nginx
+    write_version_marker
     print_summary
 }
 
